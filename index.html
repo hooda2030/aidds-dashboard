@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-DDS Dashboard</title>
+<!-- MQTT over WebSockets in the browser -->
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  :root { --bg:#eef3ea; --card:#ffffff; --ink:#15221a; --muted:#5b6b60; --green:#1e5631; --red:#b3261e;
+          --line:#d5e0d0; --good:#2e7d32; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#101712; --card:#18221b; --ink:#e7efe8; --muted:#9db0a2;
+          --green:#5fbf7f; --red:#ff7b6e; --line:#2b3a2f; --good:#6fcf85; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;
+           padding:14px 16px; background:var(--green); color:#fff; }
+  header h1 { margin:0; font-size:20px; }
+  .pill { padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.18); font-size:13px; }
+  .pill.ok::before { content:"● "; color:#8ff0a4; } .pill.bad::before { content:"● "; color:#ffb4a8; }
+  main { max-width:1100px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .tile .k { color:var(--muted); font-size:13px; } .tile .v { font-size:28px; font-weight:700; }
+  .v.good { color:var(--good); } .v.bad { color:var(--red); }
+  h2 { margin:0 0 10px; font-size:16px; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:760px) { .two { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
+  .imgs { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:8px; }
+  .imgs figure { margin:0; } .imgs img { width:100%; border-radius:8px; border:2px solid var(--red); display:block; }
+  .imgs figcaption { font-size:12px; color:var(--muted); }
+  canvas { width:100%; height:160px; display:block; }
+  .muted { color:var(--muted); font-size:13px; }
+  .result { font-size:15px; } .pass { color:var(--good); font-weight:700; } .fail { color:var(--red); font-weight:700; }
+  input { font:inherit; padding:3px 6px; border-radius:6px; border:1px solid var(--line); width:190px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI-DDS live dashboard</h1>
+  <span id="conn" class="pill bad">connecting…</span>
+  <label class="pill">topic <input id="topic" value="aidds-orv261/sorter"></label>
+</header>
+<main>
+  <section class="tiles">
+    <div class="card tile"><div class="k">Items checked</div><div class="v" id="total">0</div></div>
+    <div class="card tile"><div class="k">Good</div><div class="v good" id="good">0</div></div>
+    <div class="card tile"><div class="k">Defective (rejected)</div><div class="v bad" id="defective">0</div></div>
+    <div class="card tile"><div class="k">Defect rate</div><div class="v" id="rate">–</div></div>
+    <div class="card tile"><div class="k">AI response time</div><div class="v" id="resp">–</div></div>
+    <div class="card tile"><div class="k">Cloud lag (last)</div><div class="v" id="lag">–</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Cloud lag per item</h2>
+    <canvas id="chart" width="1000" height="160"></canvas>
+    <p class="muted">Lag measured with the Pi's own clock: decision → dashboard → receipt back on the Pi.
+      The dashed line is the 5 s requirement.</p>
+    <div class="result" id="summary">Waiting for a lag test… (run <code>scripts/cloud_lag_test.py</code> on the Pi)</div>
+  </section>
+
+  <section class="two">
+    <div class="card">
+      <h2>Latest decisions</h2>
+      <table><thead><tr><th>Item</th><th>Decision</th><th>Time</th></tr></thead><tbody id="log"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Rejected items</h2>
+      <div class="imgs" id="imgs"><span class="muted">None yet</span></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let client = null, prefix = $("topic").value.trim();
+const lags = [];   // {item, ms}
+
+function connect() {
+  if (client) client.end(true);
+  prefix = $("topic").value.trim();
+  client = mqtt.connect("wss://broker.hivemq.com:8884/mqtt",
+                        { clientId: "aidds-dash-" + Math.random().toString(16).slice(2, 10), reconnectPeriod: 2000 });
+  client.on("connect", () => {
+    $("conn").textContent = "connected"; $("conn").className = "pill ok";
+    client.subscribe(prefix + "/#", { qos: 1 });
+  });
+  client.on("close", () => { $("conn").textContent = "disconnected"; $("conn").className = "pill bad"; });
+  client.on("message", onMessage);
+}
+
+function onMessage(topic, buf) {
+  const sub = topic.slice(prefix.length + 1);
+  let d; try { d = JSON.parse(buf.toString()); } catch (e) { return; }
+  if (sub === "status") {
+    // receipt first, so the Pi's measurement includes only the time to get here (+ the way back)
+    client.publish(prefix + "/ack", JSON.stringify({ item: d.item, t_pi: d.t_pi, t_dash: Date.now() / 1000,
+                                                       where: location.hostname || "file" }), { qos: 1 });
+    $("total").textContent = d.total; $("good").textContent = d.good; $("defective").textContent = d.defective;
+    $("rate").textContent = (100 * d.defect_rate).toFixed(1) + "%";
+    $("resp").textContent = d.response_ms == null ? "–" : d.response_ms.toFixed(1) + " ms";
+    const row = document.createElement("tr");
+    row.innerHTML = `<td>${d.item ?? ""}</td><td class="${d.last_decision === "defective" ? "fail" : "pass"}">` +
+                    `${d.last_decision}</td><td>${new Date().toLocaleTimeString()}</td>`;
+    $("log").prepend(row); while ($("log").children.length > 12) $("log").lastChild.remove();
+  } else if (sub === "reject_image") {
+    if ($("imgs").querySelector(".muted")) $("imgs").innerHTML = "";
+    const f = document.createElement("figure");
+    f.innerHTML = `<img alt="rejected item ${d.item}" src="data:image/jpeg;base64,${d.jpeg_b64}">` +
+                  `<figcaption>item ${d.item}${d.fruit ? " · " + d.fruit : ""}</figcaption>`;
+    $("imgs").prepend(f); while ($("imgs").children.length > 8) $("imgs").lastChild.remove();
+  } else if (sub === "lag") {
+    lags.push({ item: d.item, ms: d.lag_ms }); $("lag").textContent = (d.lag_ms / 1000).toFixed(2) + " s"; draw();
+  } else if (sub === "lag_summary") {
+    const ok = d.pass;
+    $("summary").innerHTML = `<b>Lag test:</b> ${d.receipts} of ${d.items_sent} received · mean ${(d.mean_ms/1000).toFixed(2)} s · ` +
+      `95% under ${(d.p95_ms/1000).toFixed(2)} s · max ${(d.max_ms/1000).toFixed(2)} s → ` +
+      `<span class="${ok ? "pass" : "fail"}">${ok ? "PASS (≤ 5 s)" : "FAIL"}</span>`;
+  } else if (sub === "reset") {
+    lags.length = 0; draw(); $("log").innerHTML = ""; $("imgs").innerHTML = '<span class="muted">None yet</span>';
+    $("summary").textContent = "Lag test running…";
+  }
+}
+
+function draw() {
+  const c = $("chart"), g = c.getContext("2d"), W = c.width, H = c.height, pad = 30;
+  g.clearRect(0, 0, W, H);
+  const css = getComputedStyle(document.documentElement);
+  const maxMs = Math.max(6000, ...lags.map(l => l.ms));
+  const y = ms => H - pad / 2 - (H - pad) * ms / maxMs;
+  g.strokeStyle = css.getPropertyValue("--red"); g.setLineDash([6, 5]); g.beginPath();
+  g.moveTo(pad, y(5000)); g.lineTo(W, y(5000)); g.stroke(); g.setLineDash([]);
+  g.fillStyle = css.getPropertyValue("--muted"); g.font = "12px system-ui";
+  g.fillText("5 s", 2, y(5000) + 4); g.fillText("0", 12, y(0) + 4);
+  if (!lags.length) return;
+  const x = i => pad + (W - pad - 10) * (lags.length === 1 ? 0.5 : i / (lags.length - 1));
+  g.strokeStyle = css.getPropertyValue("--green"); g.lineWidth = 2; g.beginPath();
+  lags.forEach((l, i) => i ? g.lineTo(x(i), y(l.ms)) : g.moveTo(x(i), y(l.ms))); g.stroke();
+}
+
+$("topic").addEventListener("change", connect);
+draw(); connect();
+</script>
+</body>
+</html>
