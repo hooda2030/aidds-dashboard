@@ -1,0 +1,78 @@
+<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI-DDS · Live cloud</title>
+<style>
+  :root { --bg:#eef3ea; --card:#ffffff; --ink:#15221a; --muted:#5b6b60; --green:#1e5631; --red:#b3261e;
+          --line:#d5e0d0; --good:#2e7d32; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#101712; --card:#18221b; --ink:#e7efe8; --muted:#9db0a2;
+          --green:#5fbf7f; --red:#ff7b6e; --line:#2b3a2f; --good:#6fcf85; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;
+           padding:14px 16px; background:var(--green); color:#fff; }
+  header h1 { margin:0; font-size:20px; }
+  .pill { padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.18); font-size:13px; }
+  .pill.ok::before { content:"● "; color:#8ff0a4; } .pill.bad::before { content:"● "; color:#ffb4a8; }
+  main { max-width:1100px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .tile .k { color:var(--muted); font-size:13px; } .tile .v { font-size:28px; font-weight:700; }
+  .v.good { color:var(--good); } .v.bad { color:var(--red); }
+  h2 { margin:0 0 10px; font-size:16px; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:760px) { .two { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
+  .imgs { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:8px; }
+  .imgs figure { margin:0; } .imgs img { width:100%; border-radius:8px; border:2px solid var(--red); display:block; }
+  .imgs figcaption { font-size:12px; color:var(--muted); }
+  canvas { width:100%; height:160px; display:block; }
+  .muted { color:var(--muted); font-size:13px; }
+  .result { font-size:15px; } .pass { color:var(--good); font-weight:700; } .fail { color:var(--red); font-weight:700; }
+  input { font:inherit; padding:3px 6px; border-radius:6px; border:1px solid var(--line); width:190px; }
+
+header{background:#154734}main{max-width:1060px}body{font-variant-numeric:tabular-nums}h1{margin-right:auto!important}h2{font-size:18px}button{background:#17714c;color:white;padding:12px 20px;font-weight:bold;border:none;border-radius:8px;cursor:pointer}button:disabled{opacity:.55}#run{font-weight:700}#meter{height:94px;display:flex;align-items:end;gap:6px;border-bottom:1px solid #aaa;margin:14px 0}#meter div{background:#339869;flex:1;max-width:40px;border-radius:4px 4px 0 0}.card{padding:18px}p{line-height:1.55}.tag{font-size:12px;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted)}#event{font-size:18px;font-weight:600}
+</style>
+<header><h1>AI-DDS · Remote sorting</h1><span id="link" class="pill">Connecting</span></header>
+<main><section class="card"><div class="tag">Raspberry Pi 5 / Live events</div><h2 id="status">Waiting for a new Pi event</h2><span id="time" class="muted">Counts appear when the Pi sends a new decision.</span></section>
+<section class="tiles">
+<div class="card tile"><div class="k">Items classified</div><div class="v" id="all">–</div></div>
+<div class="card tile"><div class="k">Good</div><div class="v good" id="good">–</div></div>
+<div class="card tile"><div class="k">Defective</div><div class="v bad" id="bad">–</div></div>
+<div class="card tile"><div class="k">Defect rate</div><div class="v" id="rate">–</div></div></section>
+<section class="card"><h2>Decisions since joining</h2><table><thead><tr><th>Item</th><th>Decision</th><th>Received locally</th></tr></thead><tbody id="rows"></tbody></table></section>
+<p class="muted">Read-only · Live counts from the sorter via HTTPS. A defect flag does not confirm ejection. Relay connection does not confirm the Pi is online. Keep this page open to receive new events.</p></main>
+<script>
+const by=id=>document.getElementById(id),set=(id,value)=>by(id).textContent=value;
+function counts(g,b){set('all',g+b);set('good',g);set('bad',b);set('rate',g+b?(100*b/(g+b)).toFixed(1)+'%':'–')}
+function link(t,ok){set('link',t);by('link').className='pill '+(ok?'ok':'bad')}
+const topic=location.hash.slice(1);
+if(!/^aidds-[a-f0-9]{32}$/.test(topic)){
+ link('Viewing link required',false);set('status','Use the full viewing link from the Pi dashboard.');
+}else{
+ const es=new EventSource('https://ntfy.sh/'+topic+'/sse');
+ es.onopen=()=>link('Relay connected',true);
+ es.onerror=()=>link('Reconnecting · last values shown',false);
+ es.onmessage=e=>{
+  try{
+   const p=JSON.parse(JSON.parse(e.data).message);
+   const at=new Date().toLocaleTimeString();
+   if(p.kind==='running'){by('rows').replaceChildren();counts(0,0);set('status','Conveyor started')}
+   else if(p.kind==='stopped'||p.kind==='decision'){
+    if(![p.good,p.defective].every(x=>Number.isSafeInteger(x)&&x>=0))return;
+    if(p.kind==='decision'){
+     if(!Number.isSafeInteger(p.item)||!['GOOD','DEFECTIVE'].includes(p.label))return;
+     const r=by('rows').insertRow(0);
+     for(const x of [p.item,p.label,at])r.insertCell().textContent=x;
+     if(by('rows').rows.length>20)by('rows').deleteRow(-1);
+     set('status','Item '+p.item+' · '+p.label);
+    }else set('status','Conveyor stopped');
+    counts(p.good,p.defective);
+   }else if(p.kind==='probe'||p.kind==='hello'){set('time','Connection check received at '+at+' · no items added');return}
+   else return;
+   set('time','Latest event received at '+at)
+  }catch{}
+ };
+}
+window.onhashchange=()=>location.reload();
+</script></html>
